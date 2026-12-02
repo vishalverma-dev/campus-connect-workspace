@@ -1,16 +1,19 @@
 
-export default function EventCard({
-  event,
-  isRegistered,
-  onToggle
-}) {
-  const seatsLeft = event.seats - event.registered;
+import { Link } from 'react-router-dom';
+
+export default function EventCard({ event, isRegistered, onToggle }) {
+  const seatsLeft =
+    event.seats - event.registered - (isRegistered ? 1 : 0);
 
   return (
     <article className="card">
       <span className="badge">{event.category}</span>
 
-      <h3>{event.title}</h3>
+      <h3>
+        <Link to={`/events/${event.id}`}>
+          {event.title}
+        </Link>
+      </h3>
 
       <p className="muted">
         {event.club} · {event.date}
@@ -22,7 +25,7 @@ export default function EventCard({
 
       <button
         onClick={() => onToggle(event.id)}
-        disabled={seatsLeft <= 0 && !isRegistered}
+        disabled={seatsLeft === 0 && !isRegistered}
       >
         {isRegistered ? 'Cancel RSVP' : 'RSVP'}
       </button>
