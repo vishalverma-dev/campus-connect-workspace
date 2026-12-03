@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { pool } from '../db/pool.js';
 import validateEvent from '../middleware/validateEvent.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { cacheGet, cacheSet, cacheClear } from '../cache.js';
 
 const router = Router();
 
@@ -19,11 +20,9 @@ const SELECT_EVENTS = `
 // Checks that :id is a positive whole number
 function parseId(req, res, next) {
   const id = Number(req.params.id);
-
   if (!Number.isInteger(id) || id < 1) {
     return res.status(404).json({ error: 'Event not found' });
   }
-
   req.eventId = id;
   next();
 }
@@ -33,12 +32,26 @@ async function findEvent(id) {
     `${SELECT_EVENTS} WHERE e.id = $1 GROUP BY e.id`,
     [id]
   );
-
   return result.rows[0];
 }
 
 // GET /events (public)
+// Filters: ?category=Tech&q=web
+// Pagination: ?page=1&limit=10
 router.get('/', async (req, res) => {
+  // 1. Cache-aside: look in the cache first
+  const cacheKey = req.originalUrl;
+  const cached = cacheGet(cacheKey);
+
+  if (cached) {
+    res.set('X-Cache', 'HIT');
+    if (cached.total !== null) {
+      res.set('X-Total-Count', String(cached.total));
+    }
+    return res.json(cached.rows);
+  }
+
+  // 2. Build the filters
   const { category, q } = req.query;
   const conditions = [];
   const values = [];
@@ -57,10 +70,49 @@ router.get('/', async (req, res) => {
     ? `WHERE ${conditions.join(' AND ')}`
     : '';
 
+  // 3. Pagination (optional)
+  const page = Number(req.query.page);
+  const limit = Number(req.query.limit);
+
+  const paginate =
+    Number.isInteger(page) &&
+    page >= 1 &&
+    Number.isInteger(limit) &&
+    limit >= 1;
+
+  let total = null;
+  let pageClause = '';
+  const queryValues = [...values];
+
+  if (paginate) {
+    const countResult = await pool.query(
+      `SELECT COUNT(*)::int AS total FROM events e ${where}`,
+      values
+    );
+
+    total = countResult.rows[0].total;
+
+    const size = Math.min(limit, 100);
+    queryValues.push(size, (page - 1) * size);
+
+    pageClause =
+      `LIMIT $${queryValues.length - 1} OFFSET $${queryValues.length}`;
+  }
+
+  // 4. Ask the database (ORDER BY keeps the pages stable)
   const result = await pool.query(
-    `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id`,
-    values
+    `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id ${pageClause}`,
+    queryValues
   );
+
+  // 5. Save in the cache for 30 seconds and answer
+  cacheSet(cacheKey, { rows: result.rows, total });
+
+  res.set('X-Cache', 'MISS');
+
+  if (total !== null) {
+    res.set('X-Total-Count', String(total));
+  }
 
   res.json(result.rows);
 });
@@ -92,8 +144,9 @@ router.post(
       [title.trim(), club.trim(), category, date, Number(seats)]
     );
 
-    const created = await findEvent(inserted.rows[0].id);
+    cacheClear();
 
+    const created = await findEvent(inserted.rows[0].id);
     res.status(201).json(created);
   }
 );
@@ -110,8 +163,7 @@ router.put(
 
     const updated = await pool.query(
       `UPDATE events
-       SET title = $1, club = $2, category = $3,
-           event_date = $4, seats = $5
+       SET title = $1, club = $2, category = $3, event_date = $4, seats = $5
        WHERE id = $6`,
       [title.trim(), club.trim(), category, date, Number(seats), req.eventId]
     );
@@ -120,31 +172,27 @@ router.put(
       return res.status(404).json({ error: 'Event not found' });
     }
 
+    cacheClear();
     res.json(await findEvent(req.eventId));
   }
 );
 
 // DELETE /events/:id (admin only)
-router.delete(
-  '/:id',
-  requireAuth,
-  requireRole('admin'),
-  parseId,
-  async (req, res) => {
-    const result = await pool.query(
-      'DELETE FROM events WHERE id = $1',
-      [req.eventId]
-    );
+router.delete('/:id', requireAuth, requireRole('admin'), parseId, async (req, res) => {
+  const result = await pool.query(
+    'DELETE FROM events WHERE id = $1',
+    [req.eventId]
+  );
 
-    if (result.rowCount === 0) {
-      return res.status(404).json({ error: 'Event not found' });
-    }
-
-    res.json({ message: 'Event deleted' });
+  if (result.rowCount === 0) {
+    return res.status(404).json({ error: 'Event not found' });
   }
-);
 
-// POST /events/:id/rsvp (logged-in user, for themselves)
+  cacheClear();
+  res.json({ message: 'Event deleted' });
+});
+
+// POST /events/:id/rsvp (any logged-in user, always for themselves)
 router.post('/:id/rsvp', requireAuth, parseId, async (req, res) => {
   const event = await findEvent(req.eventId);
 
@@ -167,10 +215,10 @@ router.post('/:id/rsvp', requireAuth, parseId, async (req, res) => {
         error: 'You have already registered for this event'
       });
     }
-
     throw err;
   }
 
+  cacheClear();
   res.json(await findEvent(req.eventId));
 });
 
@@ -187,6 +235,7 @@ router.delete('/:id/rsvp', requireAuth, parseId, async (req, res) => {
     });
   }
 
+  cacheClear();
   res.json(await findEvent(req.eventId));
 });
 
