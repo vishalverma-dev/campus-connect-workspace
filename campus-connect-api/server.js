@@ -2,15 +2,19 @@
 import express from 'express';
 import cors from 'cors';
 import eventsRouter from './routes/events.js';
+import usersRouter from './routes/users.js';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// Middleware: runs on every request, in this order
+// Middleware
 app.use(cors());
 app.use(express.json());
+
 app.use((req, res, next) => {
-  console.log(`${new Date().toISOString()} ${req.method} ${req.url}`);
+  console.log(
+    `${new Date().toISOString()} ${req.method} ${req.url}`
+  );
   next();
 });
 
@@ -20,24 +24,40 @@ app.get('/', (req, res) => {
 });
 
 app.use('/events', eventsRouter);
+app.use('/users', usersRouter);
 
-// 404 handler: runs only if no route matched
+// 404 handler
 app.use((req, res) => {
   res.status(404).json({
-    error: `Route not found: ${req.method} ${req.url}`
+    error: `Route not found: ${req.method} ${req.url}`,
   });
 });
 
-// Error handler: 4 arguments, so Express knows it is for errors
+// Database error handler
 app.use((err, req, res, next) => {
   console.error(err);
-  const status = err.status || 500;
 
-  res.status(status).json({
-    error: status === 500
-      ? 'Something went wrong on the server'
-      : err.message,
-  });
+  let status = err.status || 500;
+  let message = err.message;
+
+  if (err.code === '23505') {
+    status = 409;
+    message = 'That record already exists';
+  } else if (err.code === '23503') {
+    status = 400;
+    message = 'Referenced record does not exist';
+  } else if (
+    ['22007', '22008', '22P02', '22003', '23514'].includes(err.code)
+  ) {
+    status = 400;
+    message = 'Invalid data';
+  }
+
+  if (status === 500) {
+    message = 'Something went wrong on the server';
+  }
+
+  res.status(status).json({ error: message });
 });
 
 app.listen(PORT, () => {

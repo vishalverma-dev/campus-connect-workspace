@@ -1,32 +1,74 @@
 
 import { Router } from 'express';
-import { events } from '../data/events.js';
+import { pool } from '../db/pool.js';
 import validateEvent from '../middleware/validateEvent.js';
 
 const router = Router();
 
-// GET /events (optional filters: ?category=Tech&q=web)
-router.get('/', (req, res) => {
+// Builds events in the format expected by React
+const SELECT_EVENTS = `
+  SELECT e.id, e.title, e.club, e.category,
+         to_char(e.event_date, 'YYYY-MM-DD') AS date,
+         e.seats,
+         COUNT(r.id)::int AS registered
+  FROM events e
+  LEFT JOIN rsvps r ON r.event_id = e.id
+`;
+
+// Checks that :id is a positive whole number
+function parseId(req, res, next) {
+  const id = Number(req.params.id);
+
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(404).json({ error: 'Event not found' });
+  }
+
+  req.eventId = id;
+  next();
+}
+
+// Finds one event with its RSVP count
+async function findEvent(id) {
+  const result = await pool.query(
+    `${SELECT_EVENTS} WHERE e.id = $1 GROUP BY e.id`,
+    [id]
+  );
+
+  return result.rows[0];
+}
+
+// GET /events
+// Optional filters: ?category=Tech&q=web
+router.get('/', async (req, res) => {
   const { category, q } = req.query;
-  let result = events;
+  const conditions = [];
+  const values = [];
 
   if (category) {
-    result = result.filter((e) => e.category === category);
+    values.push(category);
+    conditions.push(`e.category = $${values.length}`);
   }
 
   if (q) {
-    result = result.filter((e) =>
-      e.title.toLowerCase().includes(q.toLowerCase())
-    );
+    values.push(`%${q}%`);
+    conditions.push(`e.title ILIKE $${values.length}`);
   }
 
-  res.json(result);
+  const where = conditions.length
+    ? `WHERE ${conditions.join(' AND ')}`
+    : '';
+
+  const result = await pool.query(
+    `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id`,
+    values
+  );
+
+  res.json(result.rows);
 });
 
 // GET /events/:id
-router.get('/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const event = events.find((e) => e.id === id);
+router.get('/:id', parseId, async (req, res) => {
+  const event = await findEvent(req.eventId);
 
   if (!event) {
     return res.status(404).json({ error: 'Event not found' });
@@ -36,67 +78,71 @@ router.get('/:id', (req, res) => {
 });
 
 // POST /events
-router.post('/', validateEvent, (req, res) => {
+router.post('/', validateEvent, async (req, res) => {
   const { title, club, category, date, seats } = req.body;
 
-  const newEvent = {
-    id: events.length
-      ? Math.max(...events.map((e) => e.id)) + 1
-      : 1,
-    title: title.trim(),
-    club: club.trim(),
-    category,
-    date,
-    seats: Number(seats),
-    registered: 0,
-  };
+  const inserted = await pool.query(
+    `INSERT INTO events (title, club, category, event_date, seats)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id`,
+    [title.trim(), club.trim(), category, date, Number(seats)]
+  );
 
-  events.push(newEvent);
-  res.status(201).json(newEvent);
+  const created = await findEvent(inserted.rows[0].id);
+
+  res.status(201).json(created);
 });
 
 // PUT /events/:id
-router.put('/:id', validateEvent, (req, res) => {
-  const id = Number(req.params.id);
-  const index = events.findIndex((e) => e.id === id);
+router.put('/:id', parseId, validateEvent, async (req, res) => {
+  const { title, club, category, date, seats } = req.body;
 
-  if (index === -1) {
+  const updated = await pool.query(
+    `UPDATE events
+     SET title = $1, club = $2, category = $3,
+         event_date = $4, seats = $5
+     WHERE id = $6`,
+    [
+      title.trim(),
+      club.trim(),
+      category,
+      date,
+      Number(seats),
+      req.eventId,
+    ]
+  );
+
+  if (updated.rowCount === 0) {
     return res.status(404).json({ error: 'Event not found' });
   }
 
-  const { title, club, category, date, seats } = req.body;
-
-  events[index] = {
-    ...events[index],
-    title: title.trim(),
-    club: club.trim(),
-    category,
-    date,
-    seats: Number(seats),
-  };
-
-  res.json(events[index]);
+  res.json(await findEvent(req.eventId));
 });
 
 // DELETE /events/:id
-router.delete('/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const index = events.findIndex((e) => e.id === id);
+router.delete('/:id', parseId, async (req, res) => {
+  const result = await pool.query(
+    'DELETE FROM events WHERE id = $1',
+    [req.eventId]
+  );
 
-  if (index === -1) {
+  if (result.rowCount === 0) {
     return res.status(404).json({ error: 'Event not found' });
   }
 
-  events.splice(index, 1);
   res.json({ message: 'Event deleted' });
 });
 
-
-
 // POST /events/:id/rsvp
-router.post('/:id/rsvp', (req, res) => {
-  const id = Number(req.params.id);
-  const event = events.find((e) => e.id === id);
+// Body: { "userId": 1 }
+router.post('/:id/rsvp', parseId, async (req, res) => {
+  const userId = Number(req.body && req.body.userId);
+
+  if (!Number.isInteger(userId) || userId < 1) {
+    return res.status(400).json({ error: 'userId is required' });
+  }
+
+  const event = await findEvent(req.eventId);
 
   if (!event) {
     return res.status(404).json({ error: 'Event not found' });
@@ -106,8 +152,33 @@ router.post('/:id/rsvp', (req, res) => {
     return res.status(409).json({ error: 'Event is full' });
   }
 
-  event.registered += 1;
-  res.json(event);
+  await pool.query(
+    'INSERT INTO rsvps (user_id, event_id) VALUES ($1, $2)',
+    [userId, req.eventId]
+  );
+
+  res.json(await findEvent(req.eventId));
+});
+
+
+// DELETE /events/:id/rsvp?userId=1
+router.delete('/:id/rsvp', parseId, async (req, res) => {
+  const userId = Number(req.query.userId);
+
+  if (!Number.isInteger(userId) || userId < 1) {
+    return res.status(400).json({ error: 'Valid userId is required' });
+  }
+
+  const result = await pool.query(
+    'DELETE FROM rsvps WHERE user_id = $1 AND event_id = $2',
+    [userId, req.eventId]
+  );
+
+  if (result.rowCount === 0) {
+    return res.status(404).json({ error: 'RSVP not found' });
+  }
+
+  res.json({ message: 'RSVP cancelled' });
 });
 
 
