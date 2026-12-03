@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "node --watch --env-file=.env server.js",
     "start": "node server.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "db:setup": "node --env-file=.env db/run.js db/schema.sql",
     "db:seed": "node --env-file=.env db/run.js db/seed.sql",
     "sql": "node --env-file=.env db/run.js"
@@ -16,6 +18,11 @@
     "express-rate-limit": "^8.7.5",
     "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.3",
+    "morgan": "^1.12.1",
     "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "supertest": "^7.3.2",
+    "vitest": "^5.1.2"
   }
 }
