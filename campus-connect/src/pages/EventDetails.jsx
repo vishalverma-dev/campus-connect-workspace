@@ -2,10 +2,12 @@
 import { useState, useEffect } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { getEvent, deleteEvent } from '../api';
+import { useAuth } from '../AuthContext';
 
 export default function EventDetails() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
 
   const [event, setEvent] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -44,26 +46,18 @@ export default function EventDetails() {
 
   return (
     <main className="container">
-      <Link to="/">← Back to events</Link>
+      <Link to="/">Back to events</Link>
 
       <article className="card details">
         <span className="badge">{event.category}</span>
-
         <h1>{event.title}</h1>
-
-        <p className="muted">
-          Organised by {event.club}
-        </p>
-
+        <p className="muted">Organised by {event.club}</p>
         <p>Date: {event.date}</p>
+        <p>Seats: {event.registered} of {event.seats} taken</p>
 
-        <p>
-          Seats: {event.registered} of {event.seats} taken
-        </p>
-
-        <button onClick={handleDelete}>
-          Delete event
-        </button>
+        {user && user.role === 'admin' && (
+          <button onClick={handleDelete}>Delete event</button>
+        )}
       </article>
     </main>
   );

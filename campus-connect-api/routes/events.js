@@ -2,17 +2,18 @@
 import { Router } from 'express';
 import { pool } from '../db/pool.js';
 import validateEvent from '../middleware/validateEvent.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
 
-// Builds events in the format expected by React
+// One query that builds an event exactly as React expects it
 const SELECT_EVENTS = `
-  SELECT e.id, e.title, e.club, e.category,
-         to_char(e.event_date, 'YYYY-MM-DD') AS date,
-         e.seats,
-         COUNT(r.id)::int AS registered
-  FROM events e
-  LEFT JOIN rsvps r ON r.event_id = e.id
+   SELECT e.id, e.title, e.club, e.category,
+          to_char(e.event_date, 'YYYY-MM-DD') AS date,
+          e.seats,
+          COUNT(r.id)::int AS registered
+   FROM events e
+   LEFT JOIN rsvps r ON r.event_id = e.id
 `;
 
 // Checks that :id is a positive whole number
@@ -27,7 +28,6 @@ function parseId(req, res, next) {
   next();
 }
 
-// Finds one event with its RSVP count
 async function findEvent(id) {
   const result = await pool.query(
     `${SELECT_EVENTS} WHERE e.id = $1 GROUP BY e.id`,
@@ -37,8 +37,7 @@ async function findEvent(id) {
   return result.rows[0];
 }
 
-// GET /events
-// Optional filters: ?category=Tech&q=web
+// GET /events (public)
 router.get('/', async (req, res) => {
   const { category, q } = req.query;
   const conditions = [];
@@ -66,7 +65,7 @@ router.get('/', async (req, res) => {
   res.json(result.rows);
 });
 
-// GET /events/:id
+// GET /events/:id (public)
 router.get('/:id', parseId, async (req, res) => {
   const event = await findEvent(req.eventId);
 
@@ -77,71 +76,76 @@ router.get('/:id', parseId, async (req, res) => {
   res.json(event);
 });
 
-// POST /events
-router.post('/', validateEvent, async (req, res) => {
-  const { title, club, category, date, seats } = req.body;
+// POST /events (admin only)
+router.post(
+  '/',
+  requireAuth,
+  requireRole('admin'),
+  validateEvent,
+  async (req, res) => {
+    const { title, club, category, date, seats } = req.body;
 
-  const inserted = await pool.query(
-    `INSERT INTO events (title, club, category, event_date, seats)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id`,
-    [title.trim(), club.trim(), category, date, Number(seats)]
-  );
+    const inserted = await pool.query(
+      `INSERT INTO events (title, club, category, event_date, seats)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`,
+      [title.trim(), club.trim(), category, date, Number(seats)]
+    );
 
-  const created = await findEvent(inserted.rows[0].id);
+    const created = await findEvent(inserted.rows[0].id);
 
-  res.status(201).json(created);
-});
-
-// PUT /events/:id
-router.put('/:id', parseId, validateEvent, async (req, res) => {
-  const { title, club, category, date, seats } = req.body;
-
-  const updated = await pool.query(
-    `UPDATE events
-     SET title = $1, club = $2, category = $3,
-         event_date = $4, seats = $5
-     WHERE id = $6`,
-    [
-      title.trim(),
-      club.trim(),
-      category,
-      date,
-      Number(seats),
-      req.eventId,
-    ]
-  );
-
-  if (updated.rowCount === 0) {
-    return res.status(404).json({ error: 'Event not found' });
+    res.status(201).json(created);
   }
+);
 
-  res.json(await findEvent(req.eventId));
-});
+// PUT /events/:id (admin only)
+router.put(
+  '/:id',
+  requireAuth,
+  requireRole('admin'),
+  parseId,
+  validateEvent,
+  async (req, res) => {
+    const { title, club, category, date, seats } = req.body;
 
-// DELETE /events/:id
-router.delete('/:id', parseId, async (req, res) => {
-  const result = await pool.query(
-    'DELETE FROM events WHERE id = $1',
-    [req.eventId]
-  );
+    const updated = await pool.query(
+      `UPDATE events
+       SET title = $1, club = $2, category = $3,
+           event_date = $4, seats = $5
+       WHERE id = $6`,
+      [title.trim(), club.trim(), category, date, Number(seats), req.eventId]
+    );
 
-  if (result.rowCount === 0) {
-    return res.status(404).json({ error: 'Event not found' });
+    if (updated.rowCount === 0) {
+      return res.status(404).json({ error: 'Event not found' });
+    }
+
+    res.json(await findEvent(req.eventId));
   }
+);
 
-  res.json({ message: 'Event deleted' });
-});
+// DELETE /events/:id (admin only)
+router.delete(
+  '/:id',
+  requireAuth,
+  requireRole('admin'),
+  parseId,
+  async (req, res) => {
+    const result = await pool.query(
+      'DELETE FROM events WHERE id = $1',
+      [req.eventId]
+    );
 
-// POST /events/:id/rsvp
-// Body: { "userId": 1 }
-router.post('/:id/rsvp', parseId, async (req, res) => {
-  const userId = Number(req.body && req.body.userId);
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: 'Event not found' });
+    }
 
-  if (!Number.isInteger(userId) || userId < 1) {
-    return res.status(400).json({ error: 'userId is required' });
+    res.json({ message: 'Event deleted' });
   }
+);
 
+// POST /events/:id/rsvp (logged-in user, for themselves)
+router.post('/:id/rsvp', requireAuth, parseId, async (req, res) => {
   const event = await findEvent(req.eventId);
 
   if (!event) {
@@ -152,34 +156,38 @@ router.post('/:id/rsvp', parseId, async (req, res) => {
     return res.status(409).json({ error: 'Event is full' });
   }
 
-  await pool.query(
-    'INSERT INTO rsvps (user_id, event_id) VALUES ($1, $2)',
-    [userId, req.eventId]
-  );
+  try {
+    await pool.query(
+      'INSERT INTO rsvps (user_id, event_id) VALUES ($1, $2)',
+      [req.user.id, req.eventId]
+    );
+  } catch (err) {
+    if (err.code === '23505') {
+      return res.status(409).json({
+        error: 'You have already registered for this event'
+      });
+    }
+
+    throw err;
+  }
 
   res.json(await findEvent(req.eventId));
 });
 
-
-// DELETE /events/:id/rsvp?userId=1
-router.delete('/:id/rsvp', parseId, async (req, res) => {
-  const userId = Number(req.query.userId);
-
-  if (!Number.isInteger(userId) || userId < 1) {
-    return res.status(400).json({ error: 'Valid userId is required' });
-  }
-
+// DELETE /events/:id/rsvp (cancel my own RSVP)
+router.delete('/:id/rsvp', requireAuth, parseId, async (req, res) => {
   const result = await pool.query(
     'DELETE FROM rsvps WHERE user_id = $1 AND event_id = $2',
-    [userId, req.eventId]
+    [req.user.id, req.eventId]
   );
 
   if (result.rowCount === 0) {
-    return res.status(404).json({ error: 'RSVP not found' });
+    return res.status(404).json({
+      error: 'You have not registered for this event'
+    });
   }
 
-  res.json({ message: 'RSVP cancelled' });
+  res.json(await findEvent(req.eventId));
 });
-
 
 export default router;

@@ -3,10 +3,14 @@ DROP TABLE IF EXISTS rsvps;
 DROP TABLE IF EXISTS events;
 DROP TABLE IF EXISTS users;
 
+
 CREATE TABLE users (
-   id SERIAL PRIMARY KEY,
-   name TEXT NOT NULL,
-   email TEXT NOT NULL UNIQUE
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT,
+  role TEXT NOT NULL DEFAULT 'student'
+    CHECK (role IN ('student', 'admin'))
 );
 
 CREATE TABLE events (
